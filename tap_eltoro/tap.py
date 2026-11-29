@@ -78,6 +78,15 @@ class TapElToro(Tap):
             description="The earliest record date to sync",
         ),
         th.Property(
+            "end_date",
+            th.DateTimeType(nullable=True),
+            title="End Date",
+            description=(
+                "The last day of stats to sync (inclusive). Defaults to now. A run with an end "
+                "date pulls exactly start_date..end_date (a backfill window)."
+            ),
+        ),
+        th.Property(
             "lookback_window_days",
             th.IntegerType(nullable=True),
             default=14,
