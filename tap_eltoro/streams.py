@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 import typing as t
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from importlib import resources
 
 from singer_sdk import typing as th  # JSON Schema typing helpers
@@ -21,6 +21,18 @@ if t.TYPE_CHECKING:
 
 # TODO: Delete this is if not using json files for schema definition
 SCHEMAS_DIR = resources.files(__package__) / "schemas"
+
+
+def _parse_moment(value: str) -> datetime:
+    """An ISO date or date-time (a trailing Z included) as a datetime."""
+    value = value.strip().replace("Z", "+00:00")
+    if "T" not in value and " " not in value:
+        value = f"{value}T00:00:00+00:00"
+    return datetime.fromisoformat(value)
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
 class OrganizationsStream(ElToroStream):
@@ -649,6 +661,39 @@ class StatsStream(ElToroStream):
         """Return the API path - this will be overridden by get_path."""
         return "/v1/orgs/placeholder/stats"
 
+    def _bookmark(self, context: Context | None) -> datetime | None:
+        """This org's saved bookmark (the last stats day synced), or None on a first sync."""
+        value = self.get_context_state(context).get("replication_key_value")
+        if not value:
+            return None
+        return value if isinstance(value, datetime) else _parse_moment(str(value))
+
+    def stats_window(self, context: Context | None, now: datetime | None = None) -> tuple[datetime, datetime]:
+        """The start and end the stats request covers, in UTC.
+
+        start: the org's bookmark less lookback_window_days (stats restate for a while), or, with
+        no bookmark, start_date (30 days ago without one). end: the last second of end_date
+        (inclusive), capped at now; now without one.
+        """
+        now = now or datetime.now(timezone.utc)
+        bookmark = self._bookmark(context)
+        if bookmark is not None:
+            start = _as_utc(bookmark) - timedelta(days=int(self.config.get("lookback_window_days") or 0))
+        elif self.config.get("start_date"):
+            start = _parse_moment(str(self.config["start_date"]))
+        else:
+            start = now - timedelta(days=30)
+        start = _as_utc(start)
+        end = now
+        if self.config.get("end_date"):
+            last = _parse_moment(str(self.config["end_date"]))
+            # The API returns every day bucket the range touches: a range ending at midnight would
+            # bring the next day too, so the range ends at the last second of end_date.
+            end = min(now, datetime(last.year, last.month, last.day, 23, 59, 59, tzinfo=timezone.utc))
+        if start > end:
+            start = end
+        return start, end
+
     @override
     def prepare_request_payload(
         self,
@@ -656,36 +701,7 @@ class StatsStream(ElToroStream):
         next_page_token: t.Any | None,
     ) -> dict | None:
         """Prepare the POST request payload for the stats endpoint."""
-        # Get lookback window from config (default 14 days)
-        lookback_days = self.config.get("lookback_window_days", 14)
-        
-        # Get the starting timestamp with state management
-        bookmark = self.get_starting_timestamp(context)
-        
-        if bookmark is None:
-            # No previous state - use configured start_date or default to 30 days ago
-            if self.config.get("start_date"):
-                start_date = self.config["start_date"]
-                if isinstance(start_date, str):
-                    try:
-                        start_date = datetime.fromisoformat(start_date.replace('Z', '+00:00'))
-                    except ValueError:
-                        start_date = datetime.strptime(start_date.replace('Z', ''), '%Y-%m-%dT%H:%M:%S')
-            else:
-                start_date = datetime.now() - timedelta(days=30)
-        else:
-            # Incremental sync: Apply lookback window to bookmark
-            start_date = bookmark - timedelta(days=lookback_days)
-        
-        # End date is current time (request entire range at once)
-        from datetime import timezone
-        end_date = datetime.now(timezone.utc)
-        
-        # Ensure start_date is timezone-aware for consistent formatting
-        if hasattr(start_date, 'tzinfo') and start_date.tzinfo is None:
-            # start_date is naive, make it UTC
-            start_date = start_date.replace(tzinfo=timezone.utc)
-
+        start_date, end_date = self.stats_window(context)
         payload = {
             "start_time": start_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "end_time": end_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
